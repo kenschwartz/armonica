@@ -1,5 +1,7 @@
 # Armonica
 
+[![CI](https://github.com/kenschwartz/armonica/actions/workflows/ci.yml/badge.svg)](https://github.com/kenschwartz/armonica/actions/workflows/ci.yml)
+
 Let Claude read your Obsidian vault from anywhere. Armonica is a read-only MCP server for claude.ai, Claude Desktop, mobile, and Claude Duet, including Duet's scheduled runs. Every tool is read-only. Every path is confined to the vault root. Authentication is real OAuth 2.1 with a passphrase gate, not a secret URL.
 
 The name is Benjamin Franklin's glass armonica: Obsidian is volcanic glass, and Claude plays the other part. Armonica is an independent project, not affiliated with Anthropic or Obsidian.
@@ -13,8 +15,10 @@ The name is Benjamin Franklin's glass armonica: Obsidian is volcanic glass, and 
 
 ## Quick start
 
+You need Python 3.11 or newer and [uv](https://docs.astral.sh/uv/).
+
 ```bash
-git clone <repo-url>
+git clone https://github.com/kenschwartz/armonica.git
 cd armonica
 uv venv .venv && uv pip install --python .venv/bin/python -r requirements.txt
 ```
@@ -43,7 +47,11 @@ tailscale funnel --bg --https=443 http://127.0.0.1:8765
 curl -s https://your-host.example/healthz      # {"ok": true, ...}
 ```
 
-`setup` generates a passphrase and OAuth client credentials and prints them once: save all three in your password manager. In claude.ai, open Settings > Connectors > Add custom connector, enter `https://your-host.example/mcp`, and paste the client ID and secret under Advanced. Claude opens the sign-in page; enter the passphrase.
+`setup` generates a passphrase and OAuth client credentials and prints them once, in this order: the passphrase under a heading line, then the client ID and the client secret as two bare lines. Save all three in your password manager. In claude.ai, open Settings > Connectors > Add custom connector, enter `https://your-host.example/mcp`, and paste the client ID and secret under Advanced. Claude opens the sign-in page; enter the passphrase.
+
+**Serve it on port 443.** Claude's servers make the connection, and they only connect on the standard HTTPS port. A URL with another port, such as `https://your-host.example:8443/mcp`, fails with "Couldn't reach the server" and no request ever arrives. See Claude's [custom connector requirements](https://support.claude.com/en/articles/11175166-get-started-with-custom-connectors-using-remote-mcp). Tailscale Funnel gives a machine one hostname on 443, so one machine fronts one Armonica.
+
+**`setup` always writes port 8765 into the unit it generates,** with the launchd label `local.armonica` or the systemd unit name `armonica`, and its printed next steps name port 8765. It does not read `PORT`. To run on another port or under another name, edit the generated file and adjust the printed commands before you run them. Started as printed beside a server already on 8765, the copy fails to bind and restarts in a loop.
 
 ## Deploy fronts
 
@@ -63,9 +71,33 @@ You need one way for the internet to reach the loopback server.
 | OAuth 2.1 + PKCE | Codes are short-lived and bound to Claude's callback. Tokens are hashed at rest. |
 | Passphrase gate | Scrypt hash, not plaintext. Five failures from one IP trigger a 15-minute lockout for that IP only. |
 | IP allowlist | `/mcp`, `/token`, `/revoke` and `/.well-known/*` accept Anthropic connector egress only (`160.79.104.0/21`; `IP_ALLOWLIST_CIDR` takes a comma-separated list to change it). `/authorize` and `/login` stay open because your own browser does the sign-in; the passphrase and lockout guard them. `IP_ALLOWLIST=0` turns the check off: loopback testing only. |
+| Request limits | A stranger is refused on guarded paths before any body is read. Every request body must arrive within 10 seconds (408) and stay under 1 MB, or 64 KB for a `/token` form (413). One address may have 4 requests in flight outside the allowlist (429), and the server holds at most 64 connections (503). Every refusal closes its connection. |
 | Loopback binding | The server never binds to a public interface. TLS is terminated by the reverse proxy. |
 
 For the full threat model, see [docs/SECURITY.md](docs/SECURITY.md).
+
+## Configuration
+
+Everything is set through environment variables. The launchd plist and the systemd unit that `setup` writes carry five of them: `VAULT_ROOT`, `PUBLIC_URL`, `STATE_DIR`, `PORT` and `IP_ALLOWLIST`. launchd and systemd do not read your shell, so any other row below has to be added to that file by hand.
+
+| Variable | Default | What it does |
+|---|---|---|
+| `VAULT_ROOT` | required | Path to the vault. |
+| `PUBLIC_URL` | required | The HTTPS address your front serves, with no path. |
+| `PORT` | `8765` | Local port. The server always binds `127.0.0.1`. |
+| `STATE_DIR` | `~/.armonica` | Passphrase hash, client record, token hashes and lockout state. |
+| `VAULT_EXCLUDE` | none | Comma-separated vault folders to hide. |
+| `VAULT_INSTRUCTIONS` | a generic note | Text Claude sees on connect, for example how your vault is organized. |
+| `IP_ALLOWLIST` | on | `0` turns the address check off. Loopback testing only. |
+| `IP_ALLOWLIST_CIDR` | `160.79.104.0/21` | Comma-separated networks allowed on the guarded paths. |
+| `ALLOW_LOCAL` | off | `1` admits loopback requests that carry no `X-Forwarded-For`. Never with a public front. |
+| `MAX_REQUEST_BODY` | `1048576` | Largest request body in bytes. A `/token` form is capped at 64 KB whatever this says. |
+| `BODY_READ_TIMEOUT` | `10` | Seconds allowed for a whole request body to arrive. |
+| `PER_ADDRESS_INFLIGHT` | `4` | Requests one address may have in flight outside the allowlist. |
+| `MAX_INFLIGHT` | `64` | Open connections and running requests together. |
+| `OHS_BIN`, `OHS_DB` | unset | Optional hybrid search, described below. |
+
+A request limit set to a value that would remove it (zero, a negative number, infinity, not a number) falls back to its default.
 
 ## Optional hybrid search (OHS)
 
@@ -89,7 +121,7 @@ A six-note demo vault is included in `fixtures/demo-vault/`. Run it locally with
 .venv/bin/python scripts/demo.py
 ```
 
-This boots the server on `127.0.0.1:8798` with a throwaway state and prints the URL.
+This boots the server on `127.0.0.1:8798` with a throwaway state and prints the URL. The demo runs with the address check off, so the per-address limit applies to you: a fifth request at the same moment gets 429.
 
 ## FAQ
 

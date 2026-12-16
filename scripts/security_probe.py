@@ -450,6 +450,52 @@ def main() -> int:
                 check("no outbound egress while serving", not bad_egress, str(bad_egress[:2]))
                 listen = [line for line in lsof.splitlines() if "LISTEN" in line]
                 check("listens only on 127.0.0.1", all("127.0.0.1:8799" in line for line in listen), str(listen[:2]))
+                # stalled-body deadline check: send POST /login with Content-Length: 1000
+                # and only a few body bytes, then nothing. The live server runs with the
+                # default 10 s BODY_READ_TIMEOUT, so a 408 status line must arrive and
+                # within the deadline plus two seconds (at most 12 s).
+                import socket as _socket
+                _stall_sock = _socket.socket(_socket.AF_INET, _socket.SOCK_STREAM)
+                _stall_ok = False
+                _stall_detail = "no response"
+                try:
+                    _stall_sock.settimeout(14.0)
+                    _stall_sock.connect(("127.0.0.1", 8799))
+                    _stall_req = (
+                        b"POST /login HTTP/1.1\r\n"
+                        b"Host: 127.0.0.1:8799\r\n"
+                        b"Content-Type: application/x-www-form-urlencoded\r\n"
+                        b"Content-Length: 1000\r\n"
+                        b"\r\n"
+                        b"a=b"
+                    )
+                    _stall_buf = b""
+                    _stall_start = time.monotonic()
+                    _stall_sock.sendall(_stall_req)
+                    try:
+                        while b"\r\n" not in _stall_buf:
+                            _chunk = _stall_sock.recv(4096)
+                            if not _chunk:
+                                break
+                            _stall_buf += _chunk
+                    except _socket.timeout:
+                        pass
+                    _stall_elapsed = time.monotonic() - _stall_start
+                    _stall_line = _stall_buf.split(b"\r\n", 1)[0]
+                    _stall_parts = _stall_line.split()
+                    _stall_is_408 = len(_stall_parts) >= 2 and _stall_parts[1] == b"408"
+                    if _stall_is_408 and _stall_elapsed <= 12.0:
+                        _stall_ok = True
+                        _stall_detail = f"408 in {_stall_elapsed:.1f}s"
+                    elif _stall_is_408:
+                        _stall_detail = f"408 too late: {_stall_elapsed:.1f}s (limit 12.0s)"
+                    else:
+                        _stall_detail = f"got {_stall_buf[:40]!r} in {_stall_elapsed:.1f}s"
+                except Exception as _stall_exc:
+                    _stall_detail = str(_stall_exc)
+                finally:
+                    _stall_sock.close()
+                check("live stalled body answered within deadline", _stall_ok, _stall_detail)
         finally:
             proc.terminate()
             try:

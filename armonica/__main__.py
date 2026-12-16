@@ -7,6 +7,9 @@ Configuration comes from environment variables:
   STATE_DIR           default ~/.armonica
   VAULT_EXCLUDE       comma-separated vault folders to hide, e.g. "Private,Journal"
   VAULT_INSTRUCTIONS  optional text Claude sees on connect, e.g. how your vault is organized
+  BODY_READ_TIMEOUT   seconds to receive a whole request body, default 10
+  PER_ADDRESS_INFLIGHT  unvetted requests one address may have in flight, default 4
+  MAX_INFLIGHT        open connections and running requests together, default 64
 """
 
 from __future__ import annotations
@@ -63,7 +66,7 @@ def _patch_stdout_for_tests() -> None:
 def cmd_serve(_: argparse.Namespace) -> None:
     import uvicorn
 
-    from .server import DEFAULT_CIDRS, Config, build_app, parse_cidrs
+    from .server import DEFAULT_CIDRS, Config, _max_inflight, build_app, parse_cidrs
 
     missing = [k for k in ("VAULT_ROOT", "PUBLIC_URL") if not os.environ.get(k)]
     if missing:
@@ -101,7 +104,7 @@ def cmd_serve(_: argparse.Namespace) -> None:
     stamp_root()
     # Loopback only: Funnel is the sole way in from outside.
     uvicorn.run(app, host="127.0.0.1", port=cfg.port, proxy_headers=False, server_header=False,
-                log_config=uvicorn_log_config())
+                log_config=uvicorn_log_config(), limit_concurrency=_max_inflight())
 
 
 def cmd_set_passphrase(args: argparse.Namespace) -> None:

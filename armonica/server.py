@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import asyncio
 import base64
 import ipaddress
 import logging
+import math
 import os
 import posixpath
 import threading
@@ -35,6 +37,10 @@ _VAULT_SEMAPHORE = threading.Semaphore(2)
 
 MAX_FORM_BODY = 64 * 1024  # /token form posts larger than this are refused before buffering
 MAX_REQUEST_BODY = 1024 * 1024  # 1 MB hard ceiling on every request body (env MAX_REQUEST_BODY overrides)
+BODY_READ_TIMEOUT = 10.0  # seconds to receive a whole request body (env BODY_READ_TIMEOUT overrides)
+PER_ADDRESS_INFLIGHT = 4  # unvetted requests one address may have in flight (env PER_ADDRESS_INFLIGHT overrides)
+MAX_INFLIGHT = 64  # open connections and running requests together (env MAX_INFLIGHT overrides)
+CLOSE = (b"connection", b"close")
 
 logger = logging.getLogger("armonica")
 
@@ -131,7 +137,7 @@ class TokenNormalizeMiddleware:
                     break
             if oversized:
                 await send({"type": "http.response.start", "status": 413,
-                            "headers": [(b"content-type", b"application/json")]})
+                            "headers": [(b"content-type", b"application/json"), CLOSE]})
                 await send({"type": "http.response.body", "body": b'{"error":"payload too large"}'})
                 return
             req = Request(scope, replay(body))
@@ -221,11 +227,65 @@ class IPAllowlistMiddleware:
             safe_xff = "".join(ch if ch.isprintable() else "?" for ch in xff)[:200]
             logger.info("IP allowlist pass: derived=%s xff=%s", derived, safe_xff)
 
-        await self.app(scope, receive, send)
+        await self.app({**scope, "armonica.vetted": True}, receive, send)
 
     async def _forbid(self, send):
-        await send({"type": "http.response.start", "status": 403, "headers": [(b"content-type", b"application/json")]})
+        await send({"type": "http.response.start", "status": 403, "headers": [(b"content-type", b"application/json"), CLOSE]})
         await send({"type": "http.response.body", "body": b'{"error":"forbidden"}'})
+
+
+def _bucket(scope) -> str:
+    """Derive the per-address inflight bucket from an ASGI scope. Never raises."""
+    raw = dict(scope.get("headers", [])).get(b"x-forwarded-for")
+    if raw is not None:
+        entry = raw.decode("latin-1").split(",")[-1].strip()  # lossless: distinct bytes stay distinct buckets
+    else:
+        entry = ""
+    if not entry:
+        entry = (scope.get("client") or ("", 0))[0] or ""
+    try:
+        addr = ipaddress.ip_address(entry)
+    except ValueError:
+        return entry
+    mapped = getattr(addr, "ipv4_mapped", None)
+    if mapped is not None:
+        addr = mapped
+    if isinstance(addr, ipaddress.IPv4Address):
+        return str(addr)
+    try:
+        return str(ipaddress.ip_network(f"{addr}/64", strict=False))
+    except Exception:
+        return str(addr)
+
+
+class InflightLimitMiddleware:
+    """Cap unvetted requests in flight per address bucket."""
+
+    def __init__(self, app, per_address: int = PER_ADDRESS_INFLIGHT):
+        self.app = app
+        self.per_address = per_address
+        self.inflight: dict[str, int] = {}
+        self.routes = getattr(app, "routes", [])
+
+    async def __call__(self, scope, receive, send):
+        if scope.get("type") != "http" or scope.get("armonica.vetted") is True:
+            await self.app(scope, receive, send)
+            return
+
+        bucket = _bucket(scope)
+        if self.inflight.get(bucket, 0) >= self.per_address:
+            await send({"type": "http.response.start", "status": 429,
+                        "headers": [(b"content-type", b"application/json"), CLOSE]})
+            await send({"type": "http.response.body", "body": b'{"error":"too many requests in flight"}'})
+            return
+
+        self.inflight[bucket] = self.inflight.get(bucket, 0) + 1
+        try:
+            await self.app(scope, receive, send)
+        finally:
+            self.inflight[bucket] -= 1
+            if self.inflight[bucket] <= 0:
+                del self.inflight[bucket]
 
 
 class BodyLimitMiddleware:
@@ -241,9 +301,10 @@ class BodyLimitMiddleware:
     under it; SSE is a response stream and is untouched.
     """
 
-    def __init__(self, app, max_body: int = MAX_REQUEST_BODY):
+    def __init__(self, app, max_body: int = MAX_REQUEST_BODY, read_timeout: float = BODY_READ_TIMEOUT):
         self.app = app
         self.max_body = max_body
+        self.read_timeout = read_timeout
         self.routes = getattr(app, "routes", [])
 
     async def __call__(self, scope, receive, send):
@@ -261,23 +322,40 @@ class BodyLimitMiddleware:
                 await self._too_large(send)
                 return
 
-        body = b""
-        while True:
-            msg = await receive()
-            if msg.get("type") == "http.disconnect":
-                return
-            body += msg.get("body", b"")
-            if len(body) > self.max_body:
-                await self._too_large(send)
-                return
-            if not msg.get("more_body", False):
-                break
+        chunks = []
+        total = 0
+        too_large = False
+        try:
+            async with asyncio.timeout(self.read_timeout):
+                while True:
+                    msg = await receive()
+                    if msg.get("type") == "http.disconnect":
+                        return
+                    chunk = msg.get("body", b"")
+                    chunks.append(chunk)
+                    total += len(chunk)
+                    if total > self.max_body:
+                        too_large = True
+                        break
+                    if not msg.get("more_body", False):
+                        break
+        except TimeoutError:
+            await send({"type": "http.response.start", "status": 408,
+                        "headers": [(b"content-type", b"application/json"), CLOSE]})
+            await send({"type": "http.response.body", "body": b'{"error":"request body timeout"}'})
+            return
+        # The 413 is sent outside the deadline, so the deadline cannot fire
+        # during it and follow a started response with a second one.
+        if too_large:
+            await self._too_large(send)
+            return
 
+        body = b"".join(chunks)
         await self.app(scope, replay_once(body, receive), send)
 
     async def _too_large(self, send):
         await send({"type": "http.response.start", "status": 413,
-                    "headers": [(b"content-type", b"application/json")]})
+                    "headers": [(b"content-type", b"application/json"), CLOSE]})
         await send({"type": "http.response.body", "body": b'{"error":"payload too large"}'})
 
 
@@ -355,9 +433,15 @@ def build_app(cfg: Config):
         transport_security=security,
         host="127.0.0.1",
     )
+    return wrap_app(app, max_body=_max_request_body(), read_timeout=_body_read_timeout(),
+                    per_address=_per_address_inflight())
+
+
+def wrap_app(app, *, max_body: int, read_timeout: float, per_address: int):
     app = TokenNormalizeMiddleware(app)
+    app = BodyLimitMiddleware(app, max_body=max_body, read_timeout=read_timeout)
+    app = InflightLimitMiddleware(app, per_address=per_address)
     app = IPAllowlistMiddleware(app)
-    app = BodyLimitMiddleware(app, max_body=_max_request_body())
     return app
 
 
@@ -371,3 +455,41 @@ def _max_request_body() -> int:
     except ValueError:
         return MAX_REQUEST_BODY
     return value if value > 0 else MAX_REQUEST_BODY
+
+
+def _body_read_timeout() -> float:
+    """BODY_READ_TIMEOUT env override, falling back to the 10 s default."""
+    raw = os.environ.get("BODY_READ_TIMEOUT")
+    if not raw:
+        return BODY_READ_TIMEOUT
+    try:
+        value = float(raw)
+    except ValueError:
+        return BODY_READ_TIMEOUT
+    if not math.isfinite(value) or value <= 0:
+        return BODY_READ_TIMEOUT
+    return value
+
+
+def _per_address_inflight() -> int:
+    """PER_ADDRESS_INFLIGHT env override, falling back to the default."""
+    raw = os.environ.get("PER_ADDRESS_INFLIGHT")
+    if not raw:
+        return PER_ADDRESS_INFLIGHT
+    try:
+        value = int(raw)
+    except ValueError:
+        return PER_ADDRESS_INFLIGHT
+    return value if value > 0 else PER_ADDRESS_INFLIGHT
+
+
+def _max_inflight() -> int:
+    """MAX_INFLIGHT env override, falling back to the 64 default."""
+    raw = os.environ.get("MAX_INFLIGHT")
+    if not raw:
+        return MAX_INFLIGHT
+    try:
+        value = int(raw)
+    except ValueError:
+        return MAX_INFLIGHT
+    return value if value > 0 else MAX_INFLIGHT
